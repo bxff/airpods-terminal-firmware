@@ -1,0 +1,27 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "pico2w-release",
+      "displayName": "AirPods Terminal for Raspberry Pi Pico 2 W",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_POLICY_VERSION_MINIMUM": "3.5",
+        "PICO_BOARD": "pico2_w",
+        "USBPODS_LITE": "ON",
+        "TERMINAL_APPLE_DEVICE_ID": "OFF",
+        "TERMINAL_AACP_ENABLED": "ON",
+        "TERMINAL_MIC_CORE1_WORKER": "ON",
+        "TERMINAL_MIC_CORE1_STACK_BYTES": "12288",
+        "TERMINAL_FAST_AUDIO_RAM": "ON",
+        "TERMINAL_PICO2W_FAST_XIP": "ON",
+        "TERMINAL_AUDIO_STAGE_TIMING": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "pico2w-release", "configurePreset": "pico2w-release" }
+  ]
+}

@@ -1,0 +1,19 @@
+# macOS noise + editor state (keep git metadata and shared VS Code files)
+.*
+!.git*
+!.editorconfig
+!.vscode/launch.json
+!.vscode/settings.json
+
+# build output
+/build*
+/opt/
+
+# LHDC V5 Rust encoder build artifacts (cargo)
+3rd-party/lhdcv5/target/
+compile_commands.json
+
+# optional vendor add-ons (not part of this repo)
+/private/
+# Local Python test caches
+__pycache__/
