@@ -7,8 +7,7 @@ audio directly to the AirPods over its own Bluetooth connection.
 
 Set `prefer_new_playback` to let a fresh player take over from an older stream
 that is still running on the other computer. The old stream may continue on its
-local output. Simultaneous starts wait for an unambiguous winner. An existing
-stream, an open microphone, or a Windows track gap cannot initiate a switch.
+local output. If a verified Mac takeover interrupted an audible Windows player, the same player can reclaim the AirPods once Mac playback IO stops and the Mac is idle. Closing the Windows session, changing the Mac output, or losing observation clears this return. An idle PC stays idle. Simultaneous starts wait for an unambiguous winner. An open microphone or a Windows track gap cannot initiate a switch.
 Before the Bluetooth link is ready, a Mac player may play on the previous
 default (often the built-in speakers). After the PC takes over, an unpaused
 Mac player can continue there. With the option off, a playing incumbent keeps the route. A manual Pico
@@ -189,8 +188,8 @@ fresh playback to re-arm.
 
 - The peer has uncertain activity or cannot be observed freshly. With the default policy a playing peer also blocks the request.
 - The Pico reports manual hold, a different saved headset, or unsupported firmware.
-- The dashboard currently owns the serial port. The helper never closes it;
-  serial is opened briefly only for pair-bound guard/grant operations.
+- The dashboard releases the Pico control port between commands and status polls. Expanding Device Logger reserves the port for continuous capture. Collapse the logger to allow automatic handoff again. An older dashboard or a separate serial app can still hold the port exclusively. The Windows helper briefly retries a busy open before sending a command.
+- After Windows starts a new playback session, initial silence can last more than a second before the first audible samples. Once that same session requests the route, a brief silent meter reading pauses verification for up to 1.5 seconds. A different session, stopped IO or new activity on the other host cancels the request. After the Pico accepts a return, the helper waits within the original handoff deadline without restarting the transfer.
 - A helper/SSH request fails or its report is stale, malformed or too large.
 - The requesting stream stops, the finite request expires, or both route owners
   appear ambiguous. A retryable grant failure gets at most two attempts; loss of the original
@@ -233,8 +232,7 @@ python3 ../../tests/test-host-route.py
 1. Start the installed coordinator and check that Windows uses **USBPods** as
    its default playback device. Use a player that follows the system output on
    the Mac. Keep a copy of the same WAV on both hosts. Choose a file long enough
-   to cover the full verification window (60 seconds or longer). Leave the dashboard's
-   serial connection closed so the coordinator can read the Pico.
+   to cover the full verification window (60 seconds or longer). Collapse **Device Logger** in the updated dashboard. Disconnect older dashboards and close other serial apps.
 2. With the AirPods playing on the PC, stop that test player. On the Mac run
    `python3 verify_playback.py mac --seconds 60`. After it prints “Armed”, start
    the WAV in the Mac player. The verifier waits for a **new** acquisition from

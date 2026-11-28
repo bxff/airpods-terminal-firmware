@@ -28,6 +28,10 @@ class GrantRefused(RuntimeError):
     pass
 
 
+class RequestQuiet(GrantRefused):
+    """The original Windows session still holds IO but its meter reads silent."""
+
+
 def read_json(path):
     data = Path(path).read_bytes()
     if len(data) > LIMIT:
@@ -165,8 +169,10 @@ class Demand:
                 if (present or is_held) and not source.held and now-source.since >= 1:
                     source.armed = True
                 source.active = present; source.held = is_held; source.since = now
-            if not present and now - source.since >= 1:
-                source.armed = not is_held
+            # A new Windows session can pre-roll in silence. Only a real IO stop
+            # re-arms a consumed episode. Held silence preserves its prior state.
+            if not is_held and now - source.since >= 1:
+                source.armed = True
             if present and source.armed and now - source.since >= .5:
                 source.armed = False; self.sequence += 1
                 source.episode = self.sequence
@@ -195,15 +201,18 @@ class Arbiter:
     def __init__(self, identities=None, prefer_new=False):
         self.prefer_new = prefer_new
         self.demand = {host: Demand() for host in ('mac', 'pc')}
+        self.displaced_pc = frozenset()
         self.owner = None; self.pending = {}; self.blocked_until = 0; self.last = None
         self.mac_connected = False; self.mac_route_selected = False; self.reason = 'priming'; self.identities = identities or {}
 
     def prime(self, reason='observation_unknown'):
+        self.displaced_pc = frozenset()
         for tracker in self.demand.values(): tracker.prime()
         self.pending.clear(); self.last = None; self.reason = reason
         self.owner = None; self.mac_connected = False; self.mac_route_selected = False; self.blocked_until = 0
 
-    def settled(self, owner, now):
+    def settled(self, owner, now, displaced=frozenset()):
+        self.displaced_pc = displaced if owner == 'mac' else frozenset()
         self.owner = owner; self.pending.clear(); self.blocked_until = now + 2; self.last = now
         for tracker in self.demand.values(): tracker.baseline()
         self.reason = 'settling'
@@ -229,6 +238,9 @@ class Arbiter:
             self.pending.clear()
             for tracker in self.demand.values(): tracker.prime()
             self.owner = None
+        if not selected:
+            self.displaced_pc = frozenset()
+        self.displaced_pc &= snapshots['pc']['held_sources']
         self.mac_connected = native_mac; self.mac_route_selected = selected
         for host, tracker in self.demand.items():
             for key, sequence, when in tracker.update(snapshots[host]['sources'], now, snapshots[host]['held_sources']):
@@ -241,6 +253,14 @@ class Arbiter:
             source = self.demand[host].sources.get(request.source)
             if source is None or not source.active or source.episode != request.episode or now - request.when > 10:
                 del self.pending[host]
+        # Only a verified Mac takeover can remember a displaced Windows player.
+        # A manual Mac selection, idle computer or different session grants no return.
+        mac = snapshots['mac']
+        audible = self.displaced_pc & snapshots['pc']['sources']
+        if (audible and not self.pending and self.owner == 'mac' and self.demand['mac'].idle(now)
+                and not mac['held_sources'] and not mac['busy_unknown']):
+            key = min(audible)
+            self.pending['pc'] = Request('pc', key, self.demand['pc'].sources[key].episode, now)
         for host in sorted(self.pending, key=lambda h: (self.pending[h].when, h != 'mac')):
             request = self.pending[host]
             other = 'pc' if host == 'mac' else 'mac'
@@ -261,6 +281,7 @@ class Arbiter:
             if not older and not self.demand[other].idle(now):
                 self.reason = other + '_not_idle'; continue
             self.reason = 'grant_' + host
+            self.displaced_pc = frozenset()
             self.pending.clear()  # single grant linearization point
             return request
         if not self.pending: self.reason = 'waiting_for_new_playback'
@@ -297,6 +318,8 @@ class Adapter:
     def call(self, args, timeout=2):
         started = time.monotonic()
         result = self.runner(args, capture_output=True, timeout=timeout)
+        if args[0] == 'ssh' and result.returncode == 255:
+            raise RuntimeError('PC handoff helper unreachable over SSH')
         if result.returncode == 2 and len(result.stderr) <= LIMIT:
             try: refused = json.loads(result.stderr).get('error') == 'firmware_refused'
             except (ValueError, AttributeError): refused = False
@@ -454,10 +477,13 @@ def continuing(adapter, request, timeout=2):
     except Exception as error:
         raise GrantRefused('observation_unknown_or_identity_changed') from error
     other = 'pc' if request.host == 'mac' else 'mac'
-    if request.source not in snapshots[request.host]['sources']:
-        raise GrantRefused('requesting_source_stopped')
     if snapshots[other]['sources'] - request.displaced or snapshots[other]['busy_unknown']:
         raise GrantRefused('other_host_active_or_unknown')
+    requester = snapshots[request.host]
+    if request.source not in requester['sources']:
+        if request.host == 'pc' and request.source in requester['held_sources']:
+            raise RequestQuiet('requesting_source_silent')
+        raise GrantRefused('requesting_source_stopped')
     return snapshots
 
 
@@ -483,9 +509,24 @@ def acquire(adapter, request, lease_path, instance, emit, clock=time.monotonic, 
         if cancelled() or clock() >= deadline: raise GrantRefused('stopped_or_deadline')
     def check(observe_until=None):
         guard()
-        remaining = deadline-clock() if observe_until is None else min(deadline,observe_until)-clock()
-        if remaining <= 0: raise GrantRefused('Mac audio release did not settle within 3 seconds')
-        values = continuing(adapter, request, timeout=min(2,remaining)); guard(); return values
+        until = min(deadline, observe_until) if observe_until is not None else deadline
+        quiet_until = None
+        while True:
+            guard()
+            now = clock()
+            if now >= until: raise GrantRefused('Mac audio release did not settle within 3 seconds')
+            if quiet_until is not None and now >= quiet_until:
+                raise RequestQuiet('requesting_source_silent')
+            budget = (until if quiet_until is None else min(until, quiet_until)) - now
+            try:
+                values = continuing(adapter, request, timeout=min(2, budget))
+            except RequestQuiet:
+                if quiet_until is None: quiet_until = min(until, clock()+1.5)
+                sleep(max(0, min(.15, quiet_until-clock())))
+                continue
+            guard()
+            if quiet_until is not None and clock() >= quiet_until: raise RequestQuiet('requesting_source_silent')
+            return values
     def pc(operation):
         guard(); value = adapter.pc(operation, timeout=min(2, deadline-clock()))
         if operation == 'check':
@@ -536,6 +577,7 @@ def acquire(adapter, request, lease_path, instance, emit, clock=time.monotonic, 
             raise GrantRefused('Mac Sound selection did not verify adjustable volume')
         return result
 
+    return_requested = False
     for attempt in (1, 2):
         activation = 'coreaudio'
         release_evidence = None
@@ -605,15 +647,16 @@ def acquire(adapter, request, lease_path, instance, emit, clock=time.monotonic, 
                     if now >= release_until:
                         raise GrantRefused('Mac audio release did not settle within 3 seconds')
                     sleep(min(.25, release_until-now))
+                return_requested = True
                 pc('return')  # firmware atomically checks manual hold/pair
-                until = min(deadline, clock()+15)
                 while True:
+                    # Leave time to verify the final state of both routes.
+                    if deadline-clock() <= 4: raise GrantRefused('Pico return did not settle')
                     check(); state = pc('check')['pico']
                     if state['manual_hold']:
                         emit('blocked', reason='manual_hold'); return failed()
                     if state['connected'] and state['playing'] and state['media_allowed']: break
-                    if clock() >= until: raise RuntimeError('Pico return did not settle')
-                    sleep(.5)
+                    sleep(min(.5, max(0, deadline-clock())))
             # Players may close their old IO object while rebinding to the new
             # default. Require the very same live source on the new output.
             settle = min(deadline, clock() + (3 if host == 'mac' else 0))
@@ -647,7 +690,7 @@ def acquire(adapter, request, lease_path, instance, emit, clock=time.monotonic, 
             emit('blocked', reason=str(error)); return failed()
         except Exception as error:
             emit('attempt_failed', host=host, attempt=attempt, reason=str(error))
-            if attempt == 2 or installed_this_grant or clock()+5 >= deadline:
+            if attempt == 2 or installed_this_grant or return_requested or clock()+5 >= deadline:
                 return failed()
             try: reconcile()
             except Exception: return failed()
@@ -714,9 +757,13 @@ def run(config, directory, dry_run=False):
                         else:
                             success = acquire(adapter, host, directory/'lease.json', instance, emit, cancelled=lambda: stopping or stop_requested(directory, instance))
                             if not success: arbiter.prime('request_cancelled_or_failed')
-                            arbiter.settled(host.host if success else None, time.monotonic())
+                            arbiter.settled(host.host if success else None, time.monotonic(), host.displaced)
                     emit('observing', owner=arbiter.owner, reason=arbiter.reason,
                          mac_sources=len(values['mac']['sources']), pc_sources=len(values['pc']['sources']))
+                except subprocess.TimeoutExpired as error:
+                    pc_timeout = isinstance(error.cmd, (list, tuple)) and error.cmd and error.cmd[0] == 'ssh'
+                    arbiter.prime()
+                    emit('blocked', reason='PC observation timed out' if pc_timeout else 'Mac observation timed out')
                 except Exception as error:
                     arbiter.prime(); emit('blocked', reason=str(error))
                 time.sleep(.5)

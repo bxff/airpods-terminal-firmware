@@ -108,6 +108,36 @@ class ModelTests(unittest.TestCase):
         for t in (0,.5,1): arbiter.update(values(),t)
         for t in (1.5,2,2.5): self.assertIsNone(arbiter.update(values(['m'],['p']),t))
 
+    def test_displaced_pc_returns_only_after_mac_io_stops(self):
+        for mode in ('continues', 'no_audio', 'replaced', 'mac_held', 'mac_uncertain',
+                     'manual_route', 'lost_observation', 'left_route', 'normal_policy'):
+            with self.subTest(mode=mode):
+                arbiter = c.Arbiter(prefer_new=mode != 'normal_policy')
+                for t in (0, .5, 1, 1.5): arbiter.update(values(pc=['original']), t)
+                both = values(mac=['macplayer'], pc=['original'])
+                arbiter.update(both, 2)
+                mac_request = arbiter.update(both, 2.5)
+                if mode == 'normal_policy':
+                    self.assertIsNone(mac_request)
+                    continue
+                if mode != 'manual_route': arbiter.settled('mac', 8, mac_request.displaced)
+                for t in (8.5, 9, 9.5, 10, 10.5):
+                    self.assertIsNone(arbiter.update(values(['macplayer'], ['original'], True), t))
+                if mode == 'lost_observation': arbiter.update({}, 10.75)
+                if mode == 'left_route': arbiter.update(values(['macplayer'], ['original']), 10.75)
+                if mode == 'replaced':
+                    # The original IO ends before the quiet Mac can return it.
+                    arbiter.update(values(['macplayer'], [], True), 10.75)
+                current = values(pc=['original'], route=True)
+                if mode == 'no_audio': current['pc'].update(sources=[], held_sources=['original'])
+                if mode == 'mac_held': current['mac']['held_sources']=['macplayer']
+                if mode == 'mac_uncertain': current['mac']['busy_unknown']=True
+                if mode == 'replaced': current['pc'].update(sources=[], held_sources=['other'])
+                grants = [r for t in (11, 11.5, 12, 12.5, 13, 13.5)
+                          if (r := arbiter.update(current,t)) is not None]
+                self.assertEqual([(r.host,r.source) for r in grants],
+                                 [('pc','original')] if mode == 'continues' else [])
+
     def test_pause_resume_and_short_notifications(self):
         demand = c.Demand(); demand.update(frozenset(['app']), 0)
         demand.update(frozenset(), .5); demand.update(frozenset(['app']), .8)
@@ -176,6 +206,19 @@ class ModelTests(unittest.TestCase):
         demand = c.Demand(); demand.update(frozenset(), 0)
         demand.update(frozenset(), .5, held); demand.update(held, 1, held)
         self.assertTrue(demand.update(held, 1.5, held))
+
+    def test_new_pc_session_can_start_audibly_after_silent_preroll(self):
+        tracker = c.Demand()
+        held = frozenset(['player'])
+        tracker.update(frozenset(), 0)
+        for t in (.5, 1, 1.5, 2):
+            self.assertFalse(tracker.update(frozenset(), t, held))
+        self.assertFalse(tracker.update(held, 2.5, held))
+        self.assertEqual(len(tracker.update(held, 3, held)), 1)
+        for t in (3.5, 4, 4.5, 5):
+            tracker.update(frozenset(), t, held)
+        tracker.update(held, 5.5, held)
+        self.assertFalse(tracker.update(held, 6, held))
 
     def test_metadata_validation_and_bounded_churn(self):
         for invalid in ({}, {'schema': 1}, dict(snapshot('mac'), sources=['x']*257), dict(snapshot('mac'), connected=1)):
@@ -341,6 +384,28 @@ class AdapterTests(unittest.TestCase):
             c.bounded_run([sys.executable, '-c', 'import sys;sys.stdout.write("x"*1000000)'])
         with self.assertRaises(subprocess.TimeoutExpired):
             c.bounded_run([sys.executable, '-c', 'import time;time.sleep(1)'], timeout=.05)
+
+    def test_pc_port_open_waits_only_for_exclusive_access(self):
+        for permanently_busy in (False, True):
+            clock = Clock()
+            attempts = []
+            def open_port(port, baud, **kwargs):
+                attempts.append(clock())
+                if permanently_busy or clock() < .1:
+                    raise OSError("could not open port: PermissionError(13, 'Access is denied.')")
+                return 'opened'
+            if permanently_busy:
+                with self.assertRaisesRegex(RuntimeError, 'control port in use'):
+                    p.open_control_port(open_port, 'COM7', clock, clock.sleep)
+            else:
+                self.assertEqual(p.open_control_port(open_port, 'COM7', clock, clock.sleep), 'opened')
+            self.assertGreater(len(attempts), 1)
+            self.assertLessEqual(clock(), .45)
+        clock = Clock()
+        with self.assertRaises(FileNotFoundError):
+            p.open_control_port(lambda *a, **kw: (_ for _ in ()).throw(FileNotFoundError()),
+                                'COM7', clock, clock.sleep)
+        self.assertEqual(clock(), 0)
 
     def test_pair_bound_guard_rejects_stale_full_state(self):
         nonce, peer = '0123456789abcdef', 'aabbccddeeff'
@@ -826,6 +891,47 @@ class AcquisitionTests(unittest.TestCase):
             hosts.mac=mac
             self.assertFalse(self.invoke(hosts,'mac',directory)[0])
             self.assertEqual(hosts.calls.count(('mac','connect')),1)
+
+    def test_pc_meter_gap_during_grant_waits_for_same_audible_session(self):
+        for mode in ('resumed', 'replaced', 'peer_started', 'silent'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                hosts = FakeHosts()
+                observations = []
+                def snapshots(**kw):
+                    observations.append(None)
+                    n = len(observations)
+                    if n == 1 or (n >= 4 and mode == 'resumed'):
+                        return values(pc=['p'])
+                    if n >= 3 and mode == 'replaced': return values(pc=['other'])
+                    result = values(mac=['m'] if n >= 3 and mode == 'peer_started' else [])
+                    result['pc'].update(held_sources=['p'], busy_unknown=True)
+                    return result
+                hosts.snapshots = snapshots
+                ok, elapsed, _ = self.invoke(hosts, 'pc', directory)
+                self.assertEqual(ok, mode == 'resumed')
+                self.assertEqual(hosts.calls.count(('pc','return')), int(ok))
+                if not ok: self.assertNotIn(('mac','release'), hosts.calls)
+                self.assertLessEqual(elapsed, 1.51)
+
+    def test_accepted_pc_return_survives_slow_settle_without_reissuing(self):
+        for eventually_playing in (True, False):
+            with self.subTest(eventually_playing=eventually_playing), tempfile.TemporaryDirectory() as directory:
+                hosts = FakeHosts(); hosts.target = 'pc'
+                clock = Clock()
+                original = hosts.pc
+                def pc(op, **kwargs):
+                    result = original(op, **kwargs)
+                    if op == 'check' and ('pc','return') in hosts.calls:
+                        result['pico']['playing'] = eventually_playing and clock() >= 19
+                    return result
+                hosts.pc = pc
+                ok = c.acquire(hosts, c.Request('pc','p',1,0), Path(directory)/'lease.json',
+                               'instance', lambda *a, **kw: None, clock, clock.sleep)
+                self.assertEqual(ok, eventually_playing)
+                self.assertEqual(hosts.calls.count(('pc','return')), 1)
+                self.assertEqual(hosts.calls.count(('mac','release')), 1)
+                self.assertGreaterEqual(clock(), 19)
+                self.assertLessEqual(clock(), 45)
 
     def test_review_wrong_initial_pair_never_releases_mac(self):
         with tempfile.TemporaryDirectory() as directory:

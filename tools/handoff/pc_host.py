@@ -53,12 +53,28 @@ def probe(endpoint):
             'connected': False, 'route_selected': False, 'activity_kind': 'session_peak'}
 
 
-def serial_command(port, text, serial_factory=None, clock=time.monotonic, expected=None):
+def open_control_port(factory, port, clock, sleep):
+    deadline = clock() + .45
+    while True:
+        try:
+            return factory(port, 115200, timeout=.05, write_timeout=.2)
+        except OSError as error:
+            # pyserial wraps Windows PermissionError in SerialException.
+            denied = (getattr(error, 'winerror', None) == 5 or isinstance(error, PermissionError)
+                      or 'PermissionError(13,' in str(error))
+            if not denied: raise
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise RuntimeError('Pico control port in use; close continuous logging or the other serial app') from error
+            sleep(min(.05, remaining))
+
+
+def serial_command(port, text, serial_factory=None, clock=time.monotonic, expected=None, sleep=time.sleep):
     if serial_factory is None:
         import serial
         serial_factory = serial.Serial
     # Open only for this request; a dashboard-owned port is never interrupted.
-    with serial_factory(port, 115200, timeout=.05, write_timeout=.2) as link:
+    with open_control_port(serial_factory, port, clock, sleep) as link:
         link.reset_input_buffer()
         link.write(('!' + text + '\n').encode('ascii'))
         deadline, used, state, matched = clock() + 2, 0, {}, False
